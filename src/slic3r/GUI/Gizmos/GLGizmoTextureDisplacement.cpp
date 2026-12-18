@@ -6,6 +6,7 @@
 #include <boost/log/trivial.hpp>
 
 #include "ColorSpaceConvert.hpp"
+#include "slic3r/GUI/GUI_Colors.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Color.hpp"
@@ -673,11 +674,10 @@ void GLGizmoTextureDisplacement::render_painter_gizmo()
 
     // Once anything is painted, m_preview_glmodel holds the true displaced result (same algorithm
     // Bake uses). The untouched original topology (what render_triangles() draws) coincides exactly
-    // with it everywhere except the displaced area, so both can be drawn: the real preview geometry
-    // first, then the selectors' highlight with a small depth bias so it wins the depth test on the
+    // with it everywhere except the displaced area, so both can be drawn: the real preview geometry,
+    // and the selectors' highlight with a small depth bias so it wins the depth test on the
     // coincident surface. Where the surface has actually been displaced, the raised preview geometry
-    // legitimately occludes the flat highlight - that visible relief is itself the "this is painted"
-    // indicator in that area.
+    // stands in front of the flat highlight, so during a stroke it is drawn see-through.
     //
     // The shaded preview never actually moves geometry (it only shades), so its depth is identical to
     // the highlight's *everywhere*: the depth-biased opaque highlight would win the depth test across the
@@ -732,7 +732,11 @@ void GLGizmoTextureDisplacement::render_painter_gizmo()
             if (const ModelVolume *part = preview_part(*preview); part != nullptr)
                 previewed.push_back(part);
     }
-    m_parent.toggle_model_objects_visibility(true);
+    m_parent.toggle_model_objects_visibility(
+        true,
+        m_c->selection_info()->model_object(),
+        m_c->selection_info()->get_active_instance()
+    );
     for (const ModelVolume *volume : previewed)
         m_parent.toggle_model_objects_visibility(false, m_c->selection_info()->model_object(),
                                                   m_c->selection_info()->get_active_instance(), volume);
@@ -752,13 +756,18 @@ void GLGizmoTextureDisplacement::render_painter_gizmo()
         render_triangles(selection, previewed);
         textured_selector_drawn = false;
     } else if (use_true_preview) {
-        render_preview_mesh();
+        // While painting, draw preview see-through and after highlight, which existing relief would otherwise hide
+        const bool see_through = is_painting() && m_debug_stage < 0;
+        if (!see_through)
+            render_preview_mesh();
         glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
         glsafe(::glPolygonOffset(-1.0f, -1.0f));
         // Without paint feedback, only the parts with no preview over them: render_preview_mesh() draws
         // the rest.
         render_triangles(selection, paint_feedback ? std::vector<const ModelVolume *>{} : previewed);
         glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
+        if (see_through)
+            render_preview_mesh(0.35f);
         textured_selector_drawn = paint_feedback;
     } else {
         // render_triangles() *is* the model in a painter gizmo (it draws every model-part volume with the
@@ -786,8 +795,15 @@ void GLGizmoTextureDisplacement::render_painter_gizmo()
     // preview, the highlight is the selectors' own, except during a stroke over the colour paint: the paint
     // there is not flushed yet, so the colours are still drawn over the stroke's highlight.
     const bool preview_drawn = use_shaded || use_true_preview;
-    if (show_paint_overlay && (preview_drawn ? paint_feedback : painted_colors_drawn && is_painting()))
+    if (show_paint_overlay && (preview_drawn ? paint_feedback : painted_colors_drawn && is_painting())) {
+        // GLModel::render() re-sets "uniform_color" from the model's own color just before drawing, so the
+        // color is set on the model rather than as a uniform.
+        // ORCA: the tint takes the color of the brush
+        ColorRGBA tint = ui_colors().enforcer;
+        tint.a(0.38f);
+        m_paint_overlay_glmodel.set_color(tint);
         render_paint_overlay(m_paint_overlay_glmodel);
+    }
 
     // A fill tool's contour is drawn with the selectors, under the colour paint drawn since - which covers it
     // on a steep face, where the paint's slope-scaled offset outruns the contour's fixed one. Put it back on top,
@@ -860,6 +876,16 @@ bool GLGizmoTextureDisplacement::on_mouse(const wxMouseEvent &mouse_event)
                     mouse_event.LeftUp() || mouse_event.RightUp()))
         m_paint_overlay_dirty = true;
     return handled;
+}
+
+bool GLGizmoTextureDisplacement::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_position, bool shift_down, bool alt_down, bool control_down)
+{
+    // No brush is shown in these modes, so Ctrl + wheel has nothing to resize: let the canvas zoom.
+    if ((m_seam_edit_mode || m_adjust_texture_mode) &&
+        (action == SLAGizmoEventType::MouseWheelUp || action == SLAGizmoEventType::MouseWheelDown))
+        return false;
+
+    return GLGizmoPainterBase::gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
 }
 
 bool GLGizmoTextureDisplacement::on_mouse_seam(const wxMouseEvent &mouse_event)
@@ -1252,7 +1278,7 @@ void GLGizmoTextureDisplacement::render_seam_overlay()
     shader->stop_using();
 }
 
-void GLGizmoTextureDisplacement::render_preview_mesh()
+void GLGizmoTextureDisplacement::render_preview_mesh(float alpha)
 {
     const ModelObject *mo = m_c->selection_info()->model_object();
     if (mo == nullptr)
@@ -1267,6 +1293,11 @@ void GLGizmoTextureDisplacement::render_preview_mesh()
     const Camera      &camera          = wxGetApp().plater()->get_camera();
     const Transform3d &view_matrix     = camera.get_view_matrix();
 
+    const auto faded = [alpha](ColorRGBA color) {
+        color.a(color.a() * alpha);
+        return color;
+    };
+
     shader->start_using();
     // Each part is drawn through its own matrix: a multibody object's parts sit in different places
     // inside the object, so one matrix for all of them would pile every preview onto the first part.
@@ -1280,22 +1311,43 @@ void GLGizmoTextureDisplacement::render_preview_mesh()
                                             trafo_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
         shader->set_uniform("view_normal_matrix", view_normal_matrix);
         if (runs.empty()) {
+            const ColorRGBA own = model.get_color();
+            model.set_color(faded(own));
             model.render();
+            model.set_color(own);
         } else {
             // set_color() writes the uniform the shader reads, so one call per group is all the
             // per-triangle colour this needs.
             for (const PreviewColorRun &run : runs) {
-                model.set_color(run.color);
+                model.set_color(faded(run.color));
                 model.render(run.range, shader);
             }
         }
     };
+    const auto draw_all = [&]() {
+        if (const ModelVolume *owner = texture_volume(); owner != nullptr)
+            draw(*owner, m_preview_glmodel, m_preview_color_runs);
+        for (const std::unique_ptr<PartPreview> &preview : m_part_previews)
+            if (const ModelVolume *part = preview_part(*preview); part != nullptr)
+                draw(*part, preview->glmodel, preview->color_runs);
+    };
 
-    if (const ModelVolume *owner = texture_volume(); owner != nullptr)
-        draw(*owner, m_preview_glmodel, m_preview_color_runs);
-    for (const std::unique_ptr<PartPreview> &preview : m_part_previews)
-        if (const ModelVolume *part = preview_part(*preview); part != nullptr)
-            draw(*part, preview->glmodel, preview->color_runs);
+    GLint depth_func = GL_LESS;
+    if (alpha < 1.f) {
+        // Depth only first, so overlapping relief blends as one layer whatever the triangle order.
+        glsafe(::glGetIntegerv(GL_DEPTH_FUNC, &depth_func));
+        glsafe(::glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
+        draw_all();
+        glsafe(::glDepthFunc(GL_LEQUAL));
+        // No alpha writes: destination alpha stays 1, so a compositor (Wayland) does not see the
+        // canvas as transparent here.
+        glsafe(::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE));
+    }
+    draw_all();
+    if (alpha < 1.f) {
+        glsafe(::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
+        glsafe(::glDepthFunc(GLenum(depth_func)));
+    }
     shader->stop_using();
 }
 
@@ -1973,8 +2025,9 @@ bool GLGizmoTextureDisplacement::render_painted_colors(bool whole_stack)
     shader->set_uniform("volume_world_matrix", trafo_matrix);
     shader->set_uniform("volume_mirrored", trafo_matrix.matrix().determinant() < 0.);
     shader->set_uniform("slope.actived", m_parent.is_using_slope());
+    shader->set_uniform("overhang_color", ui_colors().overhang);
     shader->set_uniform("slope.volume_world_normal_matrix", Matrix3f(normal_matrix.cast<float>()));
-    shader->set_uniform("slope.normal_z", float(-std::cos(Geometry::deg2rad(m_highlight_by_angle_threshold_deg))));
+    shader->set_uniform("slope.normal_z", float(-std::cos(Geometry::deg2rad(get_highlight_angle_limit_deg()))));
     shader->set_uniform("slope.up_direction", get_tilt_up_direction());
     shader->set_uniform("show_wireframe", false);
     // Pulled forward and without depth writes, as the tint is (see render_paint_overlay()). The tint is
@@ -2026,9 +2079,6 @@ void GLGizmoTextureDisplacement::rebuild_paint_overlay()
     init_data.reserve_indices(patch.indices.size() * 3);
     append_paint_patch(init_data, patch, displaced);
     m_paint_overlay_glmodel.init_from(std::move(init_data));
-    // GLModel::render() re-sets "uniform_color" from this field just before drawing, so the colour
-    // has to be set here rather than as a uniform at draw time.
-    m_paint_overlay_glmodel.set_color(ColorRGBA(0.16f, 0.79f, 0.35f, 0.38f));
 }
 
 void GLGizmoTextureDisplacement::render_paint_overlay(GLModel &overlay)
@@ -2582,10 +2632,6 @@ void GLGizmoTextureDisplacement::update_uv_editor()
 {
     Plater         *plater    = wxGetApp().plater();
     UVEditorCanvas *uv_canvas = plater->get_uv_editor_canvas();
-    if (uv_canvas == nullptr)
-        return;
-    // Wired on every call rather than with the first unwrap: Unwrap itself is one of the pane's commands.
-    uv_canvas->set_command_callback([this](UVEditorCanvas::Command cmd, float value) { on_uv_command(int(cmd), value); });
 
     const ModelVolume        *mv    = texture_volume();
     TextureDisplacementLayer *layer = active_layer();
@@ -2600,6 +2646,15 @@ void GLGizmoTextureDisplacement::update_uv_editor()
         plater->show_uv_editor(false);
         return;
     }
+    if (uv_canvas == nullptr) {
+        // The pane does not exist yet: show_uv_editor() builds it after this frame. Run again right
+        // after that - both are queued on the plater, so they run in this order.
+        plater->show_uv_editor(true);
+        plater->CallAfter([this]() { update_uv_editor(); });
+        return;
+    }
+    // Wired on every call rather than with the first unwrap: Unwrap itself is one of the pane's commands.
+    uv_canvas->set_command_callback([this](UVEditorCanvas::Command cmd, float value) { on_uv_command(int(cmd), value); });
 
     // A vertex/edge edit committing (or an undo reverting one) changes the per-vertex UV overrides
     // without going through the Unwrap button. Detect that and force a re-solve, so the pane's geometry
@@ -3938,10 +3993,6 @@ void GLGizmoTextureDisplacement::update_from_model_object(bool first_update)
     // still on: a new set of selectors has none.
     m_seed_fill_last_mesh_id = -1;
 
-    std::vector<ColorRGBA> ebt_colors;
-    ebt_colors.push_back(GLVolume::NEUTRAL_COLOR);
-    ebt_colors.push_back(TriangleSelectorGUI::enforcers_color);
-    ebt_colors.push_back(TriangleSelectorGUI::blockers_color);
     m_selectors_stale = false;
     for (const ModelVolume *mv : mo->volumes) {
         if (!mv->is_model_part())
@@ -3962,7 +4013,7 @@ void GLGizmoTextureDisplacement::update_from_model_object(bool first_update)
                 m_selectors_stale = true;
                 break;
             }
-        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors));
+        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh));
         // The mask uses a single state (ENFORCER): a higher state in the file is reset to NONE.
         m_triangle_selectors.back()->deserialize(data, false, EnforcerBlockerType::ENFORCER);
         m_triangle_selectors.back()->request_update_render_data();
@@ -4056,10 +4107,11 @@ void GLGizmoTextureDisplacement::ensure_panel_icons()
 
 // Seconds on a real clock, for the tooltips' own timing.
 //
-// Not ImGui::GetTime(): nothing in OrcaSlicer ever sets io.DeltaTime, so it keeps imgui's default of
-// 1/60 per frame and its clock counts frames rather than seconds. On a canvas that renders only when
-// something asks it to, that is not a clock at all - an animation driven by it crawled while the canvas
-// was idle and raced while a moving mouse was rendering it flat out.
+// Not ImGui::GetTime(): ImGuiWrapper::new_frame() feeds io.DeltaTime the real frame time but caps it
+// at 1/60 s, so the idle gaps of the event-driven canvas don't count as time a +/- button is held.
+// That cap also means ImGui's clock stalls while the canvas is idle - a pointer resting still on a
+// control renders nothing, so the tooltip delay would never run out on ImGui's clock. A real clock
+// keeps the tooltip timing and media playback independent of how often the canvas renders.
 static double tip_now()
 {
     using clock = std::chrono::steady_clock;
@@ -4339,17 +4391,31 @@ void GLGizmoTextureDisplacement::import_custom_texture(TextureDisplacementLayer 
                          wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     if (dialog.ShowModal() != wxID_OK)
         return;
+    std::string error;
+    if (!import_texture(layer, into_u8(dialog.GetPath()), error))
+        show_error(nullptr, error);
+}
 
+bool GLGizmoTextureDisplacement::import_texture(TextureDisplacementLayer &layer, const std::string &path, std::string &error)
+{
     // Converts to the 8-bit grayscale PNG the bake code understands and copies it into the user's
     // own texture folder, so it stays available for later models (and survives an app update, which
     // rewrites the shipped folder wholesale).
-    std::string                              error;
-    const std::optional<TextureLibraryEntry> entry = import_texture_to_library(into_u8(dialog.GetPath()), error);
-    if (!entry) {
-        show_error(nullptr, error);
-        return;
-    }
+    const std::optional<TextureLibraryEntry> entry = import_texture_to_library(path, error);
+    if (!entry)
+        return false;
     set_layer_texture(layer, *entry);
+    return true;
+}
+
+bool GLGizmoTextureDisplacement::import_texture(const std::string &path, std::string &error)
+{
+    TextureDisplacementLayer *layer = active_layer();
+    if (layer == nullptr) {
+        error = "There is no active layer to put the texture on; add a layer first";
+        return false;
+    }
+    return import_texture(*layer, path, error);
 }
 
 void GLGizmoTextureDisplacement::ease_wheel_scroll(float &target, float &applied)
@@ -4571,6 +4637,7 @@ void GLGizmoTextureDisplacement::render_texture_library_popup(const ImVec2 &pane
             } else {
                 clicked = ImGui::Button("?", ImVec2(tile, tile));
             }
+            m_imgui->record_named_item(entry->name);
             if (removable)
                 ImGui::SetItemAllowOverlap(); // the remove button drawn over its corner takes its own clicks
             const ImVec2 a       = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
@@ -4592,6 +4659,7 @@ void GLGizmoTextureDisplacement::render_texture_library_popup(const ImVec2 &pane
                 const ImVec2 c(b.x - r - 2.f, a.y + r + 2.f);
                 ImGui::SetCursorScreenPos(ImVec2(c.x - r, c.y - r));
                 const bool remove_clicked = ImGui::InvisibleButton("##remove", ImVec2(2.f * r, 2.f * r));
+                m_imgui->record_named_item("Remove " + entry->name);
                 const bool hot            = ImGui::IsItemHovered();
                 dl->AddCircleFilled(c, r, hot ? IM_COL32(214, 72, 64, 235) : IM_COL32(0, 0, 0, 170));
                 const float k = 0.42f * r;
@@ -4919,6 +4987,11 @@ void GLGizmoTextureDisplacement::close_image_adjust()
         rebuild_preview();
         m_parent.set_as_dirty();
     }
+}
+
+bool GLGizmoTextureDisplacement::is_busy() const
+{
+    return !m_adjust_preview_source.empty() && (m_adjust_preview_job.valid() || m_adjust != m_adjust_preview_shown);
 }
 
 void GLGizmoTextureDisplacement::update_image_adjust_preview()
@@ -6363,21 +6436,12 @@ void GLGizmoTextureDisplacement::smooth_model()
     Plater *plater = wxGetApp().plater();
     Plater::TakeSnapshot snapshot(plater, _u8L("Smooth texture displacement"), UndoRedo::SnapshotType::GizmoAction);
 
-    // No save/restore-painting dance here, unlike subdivide and remesh: smoothing only moves vertices,
-    // it does not touch the triangle list, so every paint channel still refers to exactly the triangles
-    // it did before. set_mesh() clears the extra facets, so this saves and puts back the
-    // texture-displacement masks verbatim - no remap needed, and none of them is lost.
-    std::optional<TriangleSelector::SavedPainting>                    saved_painting = mv->save_painting();
-    std::array<TriangleSelector::TriangleSplittingData, TEXTURE_DISPLACEMENT_MAX_LAYERS> saved_texture;
-    for (int i = 0; i < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++i)
-        saved_texture[size_t(i)] = mv->texture_displacement_facet(i).get_data();
-
+    // No save/restore-painting here, unlike subdivide and remesh: smoothing only moves vertices and keeps
+    // the triangle list, so every paint channel, texture-displacement mask and the UV channel still refer
+    // to the same triangles, and set_mesh() leaves them all in place.
     mv->set_mesh(TriangleMesh(std::move(smoothed)));
     mv->set_new_unique_id();
     mv->calculate_convex_hull();
-    mv->restore_painting(saved_painting);
-    for (int i = 0; i < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++i)
-        mv->texture_displacement_facet(i).set_data(std::move(saved_texture[size_t(i)]));
 
     if (ObjectList *obj_list = wxGetApp().obj_list()) {
         const ModelObjectPtrs &objs = plater->model().objects;
@@ -7138,6 +7202,7 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
         } else {
             clicked = ImGui::Button(label.ToUTF8().data(), ImVec2(0.f, sz)); // the control is never lost to a missing icon
         }
+        m_imgui->record_named_item(into_u8(label), "toggle", active ? 1 : 0);
         ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                                             ImGui::GetColorU32(active ? orca : col_frame), style.FrameRounding);
         ImGui::PopStyleColor(na ? 3 : 1);
@@ -7163,6 +7228,7 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
         } else {
             clicked = ImGui::Button(label.ToUTF8().data(), ImVec2(0.f, sz));
         }
+        m_imgui->record_named_item(into_u8(label));
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
         ImGui::PopID();
@@ -7605,9 +7671,20 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
         if (mv != nullptr) {
             const std::string count = std::to_string(mv->texture_displacement_layers.size()) + " / " +
                                       std::to_string(TEXTURE_DISPLACEMENT_MAX_LAYERS);
+
+            const std::string add_label = "+  " + _u8L("Add layer");
+
             ImGui::SameLine();
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(count.c_str()).x));
+            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(count.c_str()).x - ImGui::CalcTextSize(add_label.c_str()).x) - (style.FrameBorderSize + style.FramePadding.x) * 2.f - style.ItemSpacing.x);
             ImGui::TextDisabled("%s", count.c_str());
+
+            ImGui::SameLine();
+            const bool full = mv->texture_displacement_layers.size() >= TEXTURE_DISPLACEMENT_MAX_LAYERS;
+            //Slic3r::format(into_u8(_L_PLURAL("All %1% layer used", "All %1% layers used", unsigned(TEXTURE_DISPLACEMENT_MAX_LAYERS))), TEXTURE_DISPLACEMENT_MAX_LAYERS)
+            m_imgui->disabled_begin(busy || full);
+            if (ImGui::Button((add_label + "##add_layer").c_str(), ImVec2(ImGui::GetContentRegionAvail().x, 0.f)))
+                add_texture_layer();
+            m_imgui->disabled_end();
         }
     }
 
@@ -7729,6 +7806,8 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
                 } else if (ImGui::Button("?##thumb", ImVec2(frame_h, frame_h))) {
                     open_picker(layer.slot);
                 }
+                // Named by position for automation: texture names repeat ("heightmap (2)").
+                m_imgui->record_named_item("Layer " + std::to_string(li + 1) + " image");
                 hover_tip(_u8L("Pick a different image for this layer. The paint, depth and tiling stay as they are."));
                 {
                     // The teal outline on the thumbnail is what marks this card as the layer being painted.
@@ -8219,6 +8298,7 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
             const float  row_w = content_rx - p0.x;
             if (ImGui::InvisibleButton("##row", ImVec2(row_w, row_h)))
                 activate_slot = layer.slot;
+            m_imgui->record_named_item("Layer " + std::to_string(li + 1));
             const bool row_hovered = ImGui::IsItemHovered();
             ImGui::SetItemAllowOverlap(); // the row's own buttons, submitted after it, still take their clicks
             drop_target(li, layer.slot, p0, ImVec2(p0.x + row_w, p0.y + row_h));
@@ -8247,6 +8327,7 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
             } else if (ImGui::Button("?##thumb", ImVec2(th, th))) {
                 open_picker(layer.slot);
             }
+            m_imgui->record_named_item("Layer " + std::to_string(li + 1) + " image");
             hover_tip(_u8L("Pick a different image for this layer. The paint, depth and tiling stay as they are."));
             ImGui::SameLine();
 
@@ -8313,16 +8394,6 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
             const std::string name = ellipsize(layer_name(l), std::max(0.f, mx.x - inner - sum_w - gap_s - x));
             fg->AddText(ImVec2(x, text_y), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
         }
-    }
-
-    if (mv != nullptr) {
-        const bool        full  = mv->texture_displacement_layers.size() >= TEXTURE_DISPLACEMENT_MAX_LAYERS;
-        const std::string label = full ? Slic3r::format(into_u8(_L_PLURAL("All %1% layer used", "All %1% layers used", unsigned(TEXTURE_DISPLACEMENT_MAX_LAYERS))), TEXTURE_DISPLACEMENT_MAX_LAYERS) :
-                                         "+  " + _u8L("Add layer");
-        m_imgui->disabled_begin(busy || full);
-        if (ImGui::Button((label + "##add_layer").c_str(), ImVec2(ImGui::GetContentRegionAvail().x, 0.f)))
-            add_texture_layer();
-        m_imgui->disabled_end();
     }
 
     // ---- Mesh preparation: Pro only. Standard pins all of it and runs it from Bake. ----
@@ -8578,24 +8649,6 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
                            "cleans up sliver triangles, displaces and simplifies in one run; nothing needs "
                            "preparing first, but it does not produce colors yet."));
         }
-        if (opts.pipeline_v2) {
-            // -1 is "auto": the row shows the recommendation, greyed; editing it makes it a fixed value.
-            const bool auto_budget = opts.v2_max_triangles_k < 0;
-            int        shown_k     = auto_budget ? v2_recommendation(*mv).budget_k : opts.v2_max_triangles_k;
-            m_imgui->disabled_begin(auto_budget);
-            // TRN Slider value: %d is the triangle budget in thousands
-            if (int_row("##v2budget", _L("Budget"), &shown_k, 0, 4000, auto_budget ? _u8L("%d k (auto)").c_str() : "%d k", 0.f,
-                        _L("How many thousand triangles this bake may spend on the area you painted. "
-                           "Relief already baked into the rest of the model is kept on top of it, so a "
-                           "second bake somewhere else gets the same budget as the first. Raise it if the "
-                           "warning below Resolution says the detail will not fit; 0 keeps every triangle "
-                           "the refinement produced, however many that is."),
-                        { { "subdivide.gif" } })) {
-                opts.v2_max_triangles_k = shown_k;
-                m_preview_params_dirty  = true;
-            }
-            m_imgui->disabled_end();
-        }
         if (SHOW_PIPELINE_DEV_CONTROLS && opts.pipeline_v2) {
             // Keeping the relief above the plate is not a checkbox: it is unconditional, in both pipelines
             // (see build_texture_displacement()).
@@ -8667,8 +8720,8 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
 
     // ---- Footer: pinned below the body, so Bake never scrolls away. ----
     const float footer_top = ImGui::GetCursorScreenPos().y;
-    ImGui::Separator();
     {
+        TextureDisplacementOptions &opts = mv->texture_displacement_options;
         const float x0 = ImGui::GetCursorPosX();
         // Over every part the bake will act on, not just the one holding the layer stack, so the count
         // the footer quotes is the count Bake is actually working with on a multibody object. Before
@@ -8682,109 +8735,150 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
                 base_facets += part->mesh().facets_count();
         }
         const int  base_k = int((base_facets + 500) / 1000);
-        const bool v2     = mv != nullptr && mv->texture_displacement_options.pipeline_v2;
+        const bool v2     = mv != nullptr && opts.pipeline_v2;
 
-        // The triangle budget is the one subdivision control Standard mode keeps: its right value depends on
-        // the part rather than on the recipe (a big model, or a fine texture, simply needs more of them), and
-        // raising or lowering it is safe without understanding anything else. Pro's Subdivide uses it too.
-        ImGui::AlignTextToFramePadding();
-        if (v2) {
-            // The one control the default pipeline needs: the edge length its refinement targets, which
-            // decides how much of the texture the mesh can carry. About eight texels per edge is where
-            // fine detail (mortar joints, knurl ridges) stops being lost between vertices.
-            TextureDisplacementOptions &opts = mv->texture_displacement_options;
-            const V2Resolution         &rec  = v2_recommendation(*mv);
-            m_imgui->text(_L("Resolution"));
-            ImGui::SameLine();
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), x0 + label_w));
-            // Auto: the edge (and the budget) follow the texture and the model. Off: the slider holds
-            // a fixed value, seeded with the recommendation so it starts from something sensible.
-            bool auto_res = opts.v2_refine_mm <= 0.f;
-            m_imgui->disabled_begin(busy);
-            if (m_imgui->bbl_checkbox(wxString::FromUTF8("##v2auto"), auto_res)) {
-                if (auto_res) {
-                    opts.v2_refine_mm       = 0.f;
-                    opts.v2_max_triangles_k = -1;
+        ImGui::Separator();
+
+        if (!m_show_resolution) 
+            ImGui::SetNextTreeNodeOpen(false);
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_FramePadding;
+        ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 0); // removes extra space on tree node indentation
+        bool auto_res = opts.v2_refine_mm <= 0.f;
+        std::string quality_title = (auto_res ? _u8L("Quality") + " (" + _u8L("Auto") + ")" 
+                                              : _u8L("Quality")) // resolution value can be shown while collapsed
+                                  + "###v2quality";  // stable ID, label can change freely
+        m_imgui->push_bold_font();
+        const bool quality_open = ImGui::TreeNodeEx(quality_title.c_str(), flags);
+        m_imgui->pop_bold_font();
+        if (quality_open) {
+            if (!m_show_resolution) {
+                m_show_resolution = true;
+                m_imgui->set_requires_extra_frame();
+            } else {
+                // The triangle budget is the one subdivision control Standard mode keeps: its right value depends on
+                // the part rather than on the recipe (a big model, or a fine texture, simply needs more of them), and
+                // raising or lowering it is safe without understanding anything else. Pro's Subdivide uses it too.
+                ImGui::AlignTextToFramePadding();
+                if (v2) {
+                    const V2Resolution         &rec  = v2_recommendation(*mv);
+
+                    // -1 is "auto": the row shows the recommendation, greyed; editing it makes it a fixed value.
+                    const bool auto_budget = opts.v2_max_triangles_k < 0;
+                    int        shown_k     = auto_budget ? v2_recommendation(*mv).budget_k : opts.v2_max_triangles_k;
+                    m_imgui->disabled_begin(auto_budget);
+                    // TRN Slider value: %d is the triangle budget in thousands
+                    if (int_row("##v2budget", _L("Budget"), &shown_k, 0, 4000, auto_budget ? _u8L("%d k (auto)").c_str() : "%d k", 0.f,
+                                _L("How many thousand triangles this bake may spend on the area you painted. "
+                                   "Relief already baked into the rest of the model is kept on top of it, so a "
+                                   "second bake somewhere else gets the same budget as the first. Raise it if the "
+                                   "warning below Resolution says the detail will not fit; 0 keeps every triangle "
+                                   "the refinement produced, however many that is."),
+                                { { "subdivide.gif" } })) {
+                        opts.v2_max_triangles_k = shown_k;
+                        m_preview_params_dirty  = true;
+                    }
+                    m_imgui->disabled_end();
+
+                    // The one control the default pipeline needs: the edge length its refinement targets, which
+                    // decides how much of the texture the mesh can carry. About eight texels per edge is where
+                    // fine detail (mortar joints, knurl ridges) stops being lost between vertices.
+                    m_imgui->text(_L("Resolution"));
+                    ImGui::SameLine();
+                    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), x0 + label_w));
+                    // Auto: the edge (and the budget) follow the texture and the model. Off: the slider holds
+                    // a fixed value, seeded with the recommendation so it starts from something sensible.
+                    m_imgui->disabled_begin(busy);
+                    if (m_imgui->bbl_checkbox(wxString::FromUTF8("##v2auto"), auto_res)) {
+                        if (auto_res) {
+                            opts.v2_refine_mm       = 0.f;
+                            opts.v2_max_triangles_k = -1;
+                        } else {
+                            opts.v2_refine_mm       = rec.edge_mm > 0.f ? rec.edge_mm : 0.3f;
+                            opts.v2_max_triangles_k = rec.budget_k > 0 ? rec.budget_k : 750;
+                        }
+                        m_preview_params_dirty = true;
+                        m_parent.set_as_dirty();
+                    }
+                    m_imgui->disabled_end();
+                    hover_tip(_u8L("On: the resolution follows the size of the model and the budget is left at its "
+                                   "default. Untick to set both yourself - worth doing for a texture much finer or "
+                                   "much coarser than the part it sits on."));
+                    ImGui::SameLine();
+                    float shown = auto_res ? rec.edge_mm : opts.v2_refine_mm;
+                    // Held in a local: the format outlives the call that reads it, and the slider and the
+                    // range in its tooltip are then formatted the same way.
+                    const std::string v2edge_format = auto_res ? _u8L("%.2f mm (auto)") : std::string("%.2f mm");
+                    const bool        v2edge_chosen = auto_res && rec.edge_mm > 0.f;
+                    const wxString    v2edge_tip =
+                        v2edge_chosen ?
+                            from_u8(Slic3r::format(_u8L("Chosen from the size of the model: %1$.2f mm triangles, "
+                                                        "budget %2% k. Untick Auto to set them yourself."),
+                                                   rec.edge_mm, rec.budget_k)) :
+                            _L("How fine the mesh is made under the paint, in millimetres. It has to be "
+                               "smaller than the detail you want out of the texture - a 0.5 mm groove needs "
+                               "triangles well under 0.5 mm. Smaller costs triangles fast: halving it needs "
+                               "four times as many, and once they no longer fit the budget the bake simplifies "
+                               "back down and the detail goes with it.");
+                    m_imgui->disabled_begin(busy || auto_res);
+                    if (typed_slider("##v2edge", x0 + panel_w - ImGui::GetCursorPosX() - edit_icon_room, &shown, 0.02f, 2.f,
+                                     v2edge_format.c_str(), true, v2edge_tip,
+                                     v2edge_chosen ? std::vector<TipMedia>{} : std::vector<TipMedia>{ { "subdivide.gif" } })) {
+                        opts.v2_refine_mm      = shown;
+                        m_preview_params_dirty = true;
+                        m_parent.set_as_dirty();
+                    }
+                    m_imgui->disabled_end();
+
+                    // What this resolution costs over what is painted, against what the budget allows. Refining
+                    // past the budget is not an error - the bake simplifies back down to it - but the result
+                    // then carries less of the texture than the resolution asks for, and the only sign of that
+                    // used to be a mesh that came out coarser than expected. Shown before the bake, so the
+                    // answer is to change a number rather than to wait out a bake and redo it.
+                    const float  edge_now   = auto_res ? rec.edge_mm : opts.v2_refine_mm;
+                    const int    budget_k   = opts.v2_max_triangles_k < 0 ? rec.budget_k : opts.v2_max_triangles_k;
+                    const size_t budget     = size_t(std::max(0, budget_k)) * 1000;
+                    const size_t needed     = estimated_refined_triangles(*mv, edge_now);
+                    // Only when it is clearly over: the estimate runs about 3% high where it matters and up to
+                    // a third high at coarse resolutions, where the mesh's own triangles are already near the
+                    // target, and a warning about a bake that would have fitted is worse than none.
+                    if (budget > 0 && needed > budget * 5 / 4) {
+                        // Thousands under a million: a 119 k budget shown as "0.1 M" says nothing.
+                        const auto count = [](size_t n) {
+                            return n >= 1000000 ? Slic3r::format("%1$.1f M", double(n) / 1000000.) :
+                                                  Slic3r::format("%1% k", (n + 500) / 1000);
+                        };
+                        // Wrapped to the panel, like the note under the buttons: unwrapped text runs past the
+                        // panel's edge and takes the window's width with it.
+                        ImGui::PushTextWrapPos(x0 + panel_w);
+                        m_imgui->warning_text(Slic3r::format(_u8L("Needs about %1% triangles, budget %2% - the bake "
+                                                                  "will simplify back down and lose detail."),
+                                                             count(needed), count(budget)));
+                        ImGui::PopTextWrapPos();
+                    }
                 } else {
-                    opts.v2_refine_mm       = rec.edge_mm > 0.f ? rec.edge_mm : 0.3f;
-                    opts.v2_max_triangles_k = rec.budget_k > 0 ? rec.budget_k : 750;
+                    m_imgui->text(_L("Triangles"));
+                    ImGui::SameLine();
+                    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), x0 + label_w));
+                    m_imgui->disabled_begin(busy);
+                    if (typed_slider_int("##subdivbudget", x0 + panel_w - ImGui::GetCursorPosX() - edit_icon_room,
+                                         &m_subdivide_budget_k, 10, 2000, "+%d k", true,
+                                         _L("How many thousand triangles the refinement may add to the model. The triangle "
+                                            "that fits worst is always split first, so even a run that spends the lot has "
+                                            "spent it where it shows most. Raise it if the relief still looks coarse."),
+                                         { { "subdivide.gif" } })) {
+                        if (m_subdivide_editing)
+                            rebuild_subdivide_preview();
+                        m_parent.set_as_dirty();
+                    }
+                    m_imgui->disabled_end();
                 }
-                m_preview_params_dirty = true;
-                m_parent.set_as_dirty();
             }
-            m_imgui->disabled_end();
-            hover_tip(_u8L("On: the resolution follows the size of the model and the budget is left at its "
-                           "default. Untick to set both yourself - worth doing for a texture much finer or "
-                           "much coarser than the part it sits on."));
-            ImGui::SameLine();
-            float shown = auto_res ? rec.edge_mm : opts.v2_refine_mm;
-            // Held in a local: the format outlives the call that reads it, and the slider and the
-            // range in its tooltip are then formatted the same way.
-            const std::string v2edge_format = auto_res ? _u8L("%.2f mm (auto)") : std::string("%.2f mm");
-            const bool        v2edge_chosen = auto_res && rec.edge_mm > 0.f;
-            const wxString    v2edge_tip =
-                v2edge_chosen ?
-                    from_u8(Slic3r::format(_u8L("Chosen from the size of the model: %1$.2f mm triangles, "
-                                                "budget %2% k. Untick Auto to set them yourself."),
-                                           rec.edge_mm, rec.budget_k)) :
-                    _L("How fine the mesh is made under the paint, in millimetres. It has to be "
-                       "smaller than the detail you want out of the texture - a 0.5 mm groove needs "
-                       "triangles well under 0.5 mm. Smaller costs triangles fast: halving it needs "
-                       "four times as many, and once they no longer fit the budget the bake simplifies "
-                       "back down and the detail goes with it.");
-            m_imgui->disabled_begin(busy || auto_res);
-            if (typed_slider("##v2edge", x0 + panel_w - ImGui::GetCursorPosX() - edit_icon_room, &shown, 0.02f, 2.f,
-                             v2edge_format.c_str(), true, v2edge_tip,
-                             v2edge_chosen ? std::vector<TipMedia>{} : std::vector<TipMedia>{ { "subdivide.gif" } })) {
-                opts.v2_refine_mm      = shown;
-                m_preview_params_dirty = true;
-                m_parent.set_as_dirty();
-            }
-            m_imgui->disabled_end();
-
-            // What this resolution costs over what is painted, against what the budget allows. Refining
-            // past the budget is not an error - the bake simplifies back down to it - but the result
-            // then carries less of the texture than the resolution asks for, and the only sign of that
-            // used to be a mesh that came out coarser than expected. Shown before the bake, so the
-            // answer is to change a number rather than to wait out a bake and redo it.
-            const float  edge_now   = auto_res ? rec.edge_mm : opts.v2_refine_mm;
-            const int    budget_k   = opts.v2_max_triangles_k < 0 ? rec.budget_k : opts.v2_max_triangles_k;
-            const size_t budget     = size_t(std::max(0, budget_k)) * 1000;
-            const size_t needed     = estimated_refined_triangles(*mv, edge_now);
-            // Only when it is clearly over: the estimate runs about 3% high where it matters and up to
-            // a third high at coarse resolutions, where the mesh's own triangles are already near the
-            // target, and a warning about a bake that would have fitted is worse than none.
-            if (budget > 0 && needed > budget * 5 / 4) {
-                // Thousands under a million: a 119 k budget shown as "0.1 M" says nothing.
-                const auto count = [](size_t n) {
-                    return n >= 1000000 ? Slic3r::format("%1$.1f M", double(n) / 1000000.) :
-                                          Slic3r::format("%1% k", (n + 500) / 1000);
-                };
-                // Wrapped to the panel, like the note under the buttons: unwrapped text runs past the
-                // panel's edge and takes the window's width with it.
-                ImGui::PushTextWrapPos(x0 + panel_w);
-                m_imgui->warning_text(Slic3r::format(_u8L("Needs about %1% triangles, budget %2% - the bake "
-                                                          "will simplify back down and lose detail."),
-                                                     count(needed), count(budget)));
-                ImGui::PopTextWrapPos();
-            }
-        } else {
-            m_imgui->text(_L("Triangles"));
-            ImGui::SameLine();
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), x0 + label_w));
-            m_imgui->disabled_begin(busy);
-            if (typed_slider_int("##subdivbudget", x0 + panel_w - ImGui::GetCursorPosX() - edit_icon_room,
-                                 &m_subdivide_budget_k, 10, 2000, "+%d k", true,
-                                 _L("How many thousand triangles the refinement may add to the model. The triangle "
-                                    "that fits worst is always split first, so even a run that spends the lot has "
-                                    "spent it where it shows most. Raise it if the relief still looks coarse."),
-                                 { { "subdivide.gif" } })) {
-                if (m_subdivide_editing)
-                    rebuild_subdivide_preview();
-                m_parent.set_as_dirty();
-            }
-            m_imgui->disabled_end();
+            ImGui::TreePop();
+        } else if (m_show_resolution) {
+            m_show_resolution = false;
+            m_imgui->set_requires_extra_frame();
         }
+        ImGui::PopStyleVar(1); // ImGuiStyleVar_IndentSpacing
 
         const float button_h = std::round(frame_h * 1.25f);
         const float button_w = std::max({

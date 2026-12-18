@@ -229,9 +229,7 @@ void process_file(const Print &print, const std::string &path, GCodeProcessorRes
     // Runs on worker threads, which have their own number format.
     CNumericLocalesSetter locales_setter;
     GCodeProcessor        processor;
-    // The combined export may be running and has set the same value.
-    if (GCodeProcessor::s_IsBBLPrinter != print.is_BBL_printer())
-        GCodeProcessor::s_IsBBLPrinter = print.is_BBL_printer();
+    processor.set_machine(print.machine());
     const Vec3d origin = print.get_plate_origin();
     processor.set_xy_offset(origin(0), origin(1));
     processor.set_move_sink({[&keep](const Move *begin, const Move *end) { keep.take(begin, end); }, {}});

@@ -67,7 +67,7 @@ wxString get_full_label(const std::string& opt_key, const DynamicPrintConfig& co
         return _L("N/A");
 
     const ConfigOptionDef* opt = config.def()->get(pure_key);
-    return opt->full_label.empty() ? opt->label : opt->full_label;
+    return from_u8(opt->full_label.empty() ? opt->label : opt->full_label);
 }
 
 wxString get_string_value(const std::string& opt_key, const DynamicPrintConfig& config)
@@ -180,6 +180,12 @@ wxString get_string_value(const std::string& opt_key, const DynamicPrintConfig& 
                 for (size_t id = 0; id < strings->size(); id++)
                     out += from_u8(strings->get_at(id)) + "\n";
                 out.RemoveLast(1);
+                return out;
+            }
+            if (orig_opt_idx < 0 && opt->gui_flags == "serialized") {
+                // Joins the entries as the settings tab shows them.
+                for (const std::string& value : strings->values)
+                    out += from_u8(value) + ";";
                 return out;
             }
             if (!strings->empty() && opt_idx < strings->values.size())
