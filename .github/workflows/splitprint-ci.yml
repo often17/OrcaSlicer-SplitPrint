@@ -1,0 +1,127 @@
+name: SplitPrint - CI
+
+# Tests the SplitPrint work: for each push to splitprint and each pull request
+# into it (including the daily upstream-sync PR), build OrcaSlicer on Linux and
+# run the whole unit-test suite, so the [SplitPrint] cases and "feature off =
+# upstream behaviour" are both checked, plus the tests of tools/splitprint.
+#
+# Upstream's own workflows are disabled on this fork (see
+# splitprint-sync-upstream.yml), so this job uses no other workflow, only the
+# composite action .github/actions/apt-install-deps and the build scripts.
+# The deps cache key matches upstream's Linux key, so a deps tree built for
+# main is reused here when deps/ is the same.
+
+on:
+  push:
+    branches: [splitprint]
+    paths-ignore: ['**.md', 'docs/**', 'SoftFever_doc/**']
+  pull_request:
+    branches: [splitprint]
+    paths-ignore: ['**.md', 'docs/**', 'SoftFever_doc/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: splitprint-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python_tools:
+    name: Python tools tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/splitprint
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: check.py
+        run: python -I tools/splitprint/test_check.py
+      - name: run_dual.py
+        run: python -I tools/splitprint/test_run_dual.py
+
+  linux:
+    name: Linux build and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v7
+
+      - name: Deps cache key
+        id: deps
+        run: echo "key=linux-clang-cache-orcaslicer_deps-build-${{ hashFiles('deps/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore deps
+        id: deps_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ steps.deps.outputs.key }}
+
+      - name: Install system packages
+        uses: ./.github/actions/apt-install-deps
+
+      - name: Compiler cache
+        id: ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: splitprint-linux
+          max-size: 3G
+          job-summary: ''
+
+      - name: Enable compiler cache
+        if: ${{ steps.ccache.outcome == 'success' }}
+        run: |
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
+          echo "CCACHE_DEPEND=1" >> "$GITHUB_ENV"
+
+      - name: Build deps
+        if: steps.deps_cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p deps/build/destdir
+          ./build_linux.sh -drlL
+          # Keep only the installed tree; the rest is build scratch.
+          find deps/build -mindepth 1 -maxdepth 1 ! -name OrcaSlicer_dep -exec rm -rf {} +
+          df -h /
+
+      - name: Save deps
+        if: steps.deps_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ steps.deps.outputs.key }}
+
+      - name: Build slicer and tests
+        run: ./build_linux.sh -strlL
+
+      - name: Run unit tests
+        timeout-minutes: 30
+        run: scripts/run_unit_tests.sh build/tests Release
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: splitprint-unit-test-logs
+          path: build/tests/**/*.log
+          if-no-files-found: ignore
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: splitprint-unit-test-results
+          path: ctest_results.xml
+          if-no-files-found: ignore

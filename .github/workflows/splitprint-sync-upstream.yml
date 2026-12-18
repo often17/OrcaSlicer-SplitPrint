@@ -1,0 +1,110 @@
+name: SplitPrint - Sync upstream
+
+# Keeps this fork in step with OrcaSlicer/OrcaSlicer, once a day:
+#   1. main is synced with upstream main (fast-forward, or a merge commit
+#      because main also carries the two splitprint-*.yml workflows).
+#   2. A pull request merging main into splitprint is opened, or brought up to
+#      date, so "SplitPrint - CI" tests upstream's changes before they land.
+#      Conflicts show on the PR; nothing is merged into splitprint for you.
+#   3. Every workflow except the two splitprint-*.yml ones is kept disabled.
+#      Upstream's builds and issue/PR bots are for upstream's repository; on
+#      this fork they only produced failure emails. A sync that brings in a new
+#      upstream workflow disables it here.
+#
+# Scheduled runs only start from the default branch (main). The file also sits
+# on splitprint so the two branches don't differ on it.
+#
+# Needs the repository secret SYNC_TOKEN: a fine-grained personal access token
+# with access to this repository only and these permissions set to
+# "Read and write": Contents, Pull requests, Workflows. The built-in
+# GITHUB_TOKEN can't push upstream's changes to .github/workflows (upstream
+# edits them almost daily), and pull requests it opens don't start CI.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write # disable workflows (step 3)
+  contents: read
+
+concurrency:
+  group: splitprint-sync-upstream
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ github.repository }}
+  FEATURE_BRANCH: splitprint
+
+jobs:
+  sync:
+    if: github.repository != 'OrcaSlicer/OrcaSlicer'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check for SYNC_TOKEN
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::The repository secret SYNC_TOKEN is missing. See the comment at the top of .github/workflows/splitprint-sync-upstream.yml."
+            exit 1
+          fi
+
+      - name: Sync main with OrcaSlicer/OrcaSlicer
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if ! out=$(gh api -X POST "repos/$REPO/merge-upstream" -f branch=main \
+                       --jq '"\(.merge_type): \(.message)"' 2>&1); then
+            echo "::error::Could not sync main with upstream: $out"
+            echo "If this is a merge conflict, sync by hand: git fetch upstream && git checkout main && git merge upstream/main && git push origin main"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: Open or update the pull request into ${{ env.FEATURE_BRANCH }}
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          ahead=$(gh api "repos/$REPO/compare/$FEATURE_BRANCH...main" --jq .ahead_by)
+          if [ "$ahead" = 0 ]; then
+            echo "$FEATURE_BRANCH already contains everything on main."
+            exit 0
+          fi
+          pr=$(gh pr list -R "$REPO" --base "$FEATURE_BRANCH" --head main --state open \
+                 --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            echo "PR #$pr is open and now carries the latest upstream ($ahead commits)."
+            exit 0
+          fi
+          gh pr create -R "$REPO" --base "$FEATURE_BRANCH" --head main \
+            --title "Merge upstream OrcaSlicer into $FEATURE_BRANCH" \
+            --body "Opened by the \`SplitPrint - Sync upstream\` workflow. main is synced with OrcaSlicer/OrcaSlicer daily, and this PR follows it until it is merged.
+
+          Before merging, check that \`SplitPrint - CI\` passes. If GitHub reports conflicts, resolve them locally:
+
+          \`\`\`
+          git fetch origin
+          git checkout $FEATURE_BRANCH
+          git merge origin/main
+          # fix conflicts, build, run the tests
+          git push origin $FEATURE_BRANCH
+          \`\`\`"
+
+      - name: Keep every other workflow disabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          keep='^\.github/workflows/splitprint-(ci|sync-upstream)\.yml$'
+          gh api --paginate "repos/$REPO/actions/workflows" \
+            --jq '.workflows[] | select(.state == "active") | "\(.id) \(.path)"' |
+          while read -r id path; do
+            if [[ ! "$path" =~ $keep ]]; then
+              echo "Disabling $path"
+              gh api -X PUT "repos/$REPO/actions/workflows/$id/disable" --silent ||
+                echo "::warning::Could not disable $path"
+            fi
+          done
